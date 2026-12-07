@@ -57,6 +57,39 @@ def _assert_relative_rms_close(
     ), f"{name} relative RMS error {relative_rms:.4g} exceeds tolerance {tolerance}"
 
 
+@pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
+def test_batch_invariant_gdn_packed_gradients():
+    """Policy backpropagation agrees with independent FP32 recurrences across a chunk boundary."""
+    from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
+
+    lengths = (17, 66)
+    shape = (1, sum(lengths), 4, 64)
+    device = torch.device("cuda", Utils.rank % torch.cuda.device_count())
+    generator = torch.Generator(device=device).manual_seed(131)
+
+    def sample(shape):
+        return torch.randn(shape, generator=generator, device=device)
+
+    q, k = (F.normalize(sample(shape), dim=-1).bfloat16() for _ in range(2))
+    v = sample(shape).bfloat16()
+    g, beta = -sample(shape[:-1]).abs(), sample(shape[:-1]).sigmoid()
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, g, beta))
+    cu_seqlens = torch.tensor([0, lengths[0], sum(lengths)], device=device, dtype=torch.int32)
+    output = gdn_module._BatchInvariantGatedDeltaRule.apply(*inputs, cu_seqlens)
+    grad_output = sample(shape).to(output.dtype)
+    actual = torch.autograd.grad(output, inputs, grad_output)
+
+    reference = []
+    for start, end in ((0, lengths[0]), (lengths[0], sum(lengths))):
+        values = tuple(x[:, start:end].detach().float().requires_grad_() for x in inputs)
+        q, k, v, g, beta = values
+        out, _ = naive_recurrent_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta)
+        reference.append(torch.autograd.grad(out, values, grad_output[:, start:end].float()))
+    for name, grad, parts in zip(("q", "k", "v", "g", "beta"), actual, zip(*reference)):
+        _assert_relative_rms_close(grad, torch.cat(parts, dim=1), 0.025, name)
+
+
 class _GDNVariantStub(SimpleNamespace):
     """Use the real runtime geometry helpers when testing backend selection."""
 
@@ -69,6 +102,7 @@ def _make_gdn_variant_stub(backend: str, *, deterministic_mode: bool = False) ->
     stub = _GDNVariantStub(
         config=SimpleNamespace(
             deterministic_mode=deterministic_mode,
+            batch_invariant_mode=False,
             gdn_kernel_backend=backend,
             gdn_pre_gated_delta_rule_fusion=False,
             linear_key_head_dim=64,

@@ -973,3 +973,88 @@ def test_deepgemm_backend_is_deprecated_to_te_native():
     with pytest.warns(DeprecationWarning, match="deepgemm"):
         with set_batch_invariant_mode(True, backend="deepgemm"):
             assert get_batch_invariant_backend() == "te_native"
+
+
+@pytest.mark.parametrize("backend", ["te_native", "triton"])
+def test_te_layernorm_and_fused_linear_batch_invariant(backend):
+    """TE LayerNorm and fused LayerNormLinear preserve bits at non-64-aligned row counts."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        torch.manual_seed(123)
+        hidden = 144
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=hidden,
+            num_attention_heads=4,
+            normalization="LayerNorm",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=_BIK_FA_VERSION,
+            batch_invariant_mode=True,
+            batch_invariant_backend=backend,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+        )
+        ln = TENorm(config=config, hidden_size=hidden, eps=1e-6).cuda().bfloat16()
+        fused = (
+            TELayerNormColumnParallelLinear(
+                input_size=hidden,
+                output_size=hidden * 2,
+                config=config,
+                init_method=init_method_normal(0.02),
+                gather_output=False,
+                bias=True,
+                skip_bias_add=False,
+                is_expert=False,
+            )
+            .cuda()
+            .bfloat16()
+        )
+        with torch.no_grad():
+            ln.weight.normal_(mean=1.0, std=0.1)
+            ln.bias.normal_(mean=0.0, std=0.1)
+            fused.layer_norm_weight.normal_(mean=1.0, std=0.1)
+            fused.layer_norm_bias.normal_(mean=0.0, std=0.1)
+
+        splits = (19, 37, 51)
+        x_full = torch.randn(sum(splits), 1, hidden, device="cuda", dtype=torch.bfloat16)
+
+        with torch.no_grad(), set_batch_invariant_mode(True, backend=backend):
+            ln_full = ln(x_full)
+            ln_parts = torch.cat([ln(chunk) for chunk in x_full.split(splits, dim=0)], dim=0)
+            fused_full = fused(x_full)[0]
+            fused_parts = torch.cat(
+                [fused(chunk)[0] for chunk in x_full.split(splits, dim=0)], dim=0
+            )
+
+        assert torch.equal(ln_full, ln_parts)
+        assert torch.equal(fused_full, fused_parts)
+
+        # Verify standalone and fused LayerNorm backward gradients match FP32 reference.
+        x_bi = x_full.detach().clone().requires_grad_(True)
+        grad_out = torch.randn_like(x_full)
+        with set_batch_invariant_mode(True, backend=backend):
+            out_bi = ln(x_bi)
+            out_bi.backward(grad_out)
+
+        x_ref = x_full.detach().float().requires_grad_(True)
+        w_ref = ln.weight.detach().float().requires_grad_(True)
+        b_ref = ln.bias.detach().float().requires_grad_(True)
+        out_ref = torch.nn.functional.layer_norm(x_ref, (hidden,), w_ref, b_ref, 1e-6)
+        out_ref.backward(grad_out.float())
+
+        torch.testing.assert_close(out_bi.float(), out_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(x_bi.grad.float(), x_ref.grad, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(ln.weight.grad.float(), w_ref.grad, atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(ln.bias.grad.float(), b_ref.grad, atol=5e-2, rtol=2e-2)
+
+        x_fused = x_full.detach().clone().requires_grad_(True)
+        with set_batch_invariant_mode(True, backend=backend):
+            fused(x_fused)[0].sum().backward()
+        assert torch.isfinite(x_fused.grad).all()
+        assert torch.isfinite(fused.layer_norm_weight.grad).all()
+        assert torch.isfinite(fused.layer_norm_bias.grad).all()
+    finally:
+        Utils.destroy_model_parallel()

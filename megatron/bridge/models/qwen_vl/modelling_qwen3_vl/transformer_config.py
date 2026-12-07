@@ -22,8 +22,8 @@ import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 
-from megatron.training.utils.cuda_graph import clear_cuda_graph_modules, set_cuda_graph_modules
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.utils.cuda_graph import clear_cuda_graph_modules, set_cuda_graph_modules
 
 
 @dataclass
@@ -225,5 +225,20 @@ def get_vision_model_config(hf_config, megatron_config=None):
 
     if megatron_config is not None and hasattr(megatron_config, "use_cpu_initialization"):
         config.use_cpu_initialization = megatron_config.use_cpu_initialization
+
+    if megatron_config is not None and getattr(megatron_config, "batch_invariant_mode", False):
+        if config.cuda_graph_impl != "none":
+            raise ValueError(
+                "Batch-invariant vision encoder does not support vision CUDA graphs; "
+                "set vision_cuda_graph_impl='none'."
+            )
+        config.batch_invariant_mode = True
+        config.batch_invariant_backend = megatron_config.batch_invariant_backend
+        config.batch_invariant_collective = megatron_config.batch_invariant_collective
+        config.batch_invariant_peer_tp_size = megatron_config.batch_invariant_peer_tp_size
+        config.attention_backend = megatron_config.attention_backend
+        config.flash_attention_version = megatron_config.flash_attention_version
+        config.bf16 = megatron_config.bf16
+        config.params_dtype = megatron_config.params_dtype
 
     return config

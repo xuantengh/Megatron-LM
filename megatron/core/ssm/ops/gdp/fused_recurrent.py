@@ -334,6 +334,7 @@ def fused_recurrent_gated_delta_rule_update(
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     use_beta_sigmoid_in_kernel: bool = False,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the recurrent Gated Delta Rule forward pass.
 
@@ -367,6 +368,7 @@ def fused_recurrent_gated_delta_rule_update(
         A_log: `[HV]` log decay rates. When given, `g` is the raw gate input and
             the kernel forms the decay `-exp(A_log) * softplus(g + dt_bias)`.
         dt_bias: `[HV]` gate bias, used only together with `A_log`.
+        batch_invariant: Keep recurrent arithmetic identical across policy and cached inference.
         use_beta_sigmoid_in_kernel: Whether `beta` is a logit to be passed
             through a sigmoid in-kernel.
 
@@ -400,9 +402,12 @@ def fused_recurrent_gated_delta_rule_update(
     assert (
         state_indices is None or state is not None
     ), "state_indices requires the state cache it indexes into"
-    # Checked before the launch, which updates the shared state cache in place.
+    if cu_seqlens is not None:
+        assert B == 1, "variable-length inputs must have a single packed batch row"
+        cu_seqlens = cu_seqlens.contiguous()
     if state_indices is not None:
-        assert cu_seqlens is None, "state_indices with cu_seqlens is not supported yet"
+        assert state_indices.shape == (N,), "expected one cache slot per sequence"
+        state_indices = state_indices.contiguous()
 
     if compact_output:
         assert cu_seqlens is None, "compact_output requires fixed-length input"
@@ -411,7 +416,8 @@ def fused_recurrent_gated_delta_rule_update(
         ), "compact_output requires a whole number of steps per token"
         o = torch.empty((B, T // steps_per_token, HV, V), device=v.device, dtype=v.dtype)
     else:
-        o = torch.empty_like(v)
+        # The last packed sequence can end before the physical token buffer.
+        o = torch.zeros_like(v) if cu_seqlens is not None else torch.empty_like(v)
     if state is not None:
         assert state.shape[1:] == (HV, K, V), (
             f"state is expected to have shape [num_slots, {HV}, {K}, {V}], "
@@ -449,6 +455,8 @@ def fused_recurrent_gated_delta_rule_update(
         ), "intermediate_states requires the slot-indexed state cache it shadows"
         final_state = q.new_empty(N, HV, K, V, dtype=torch.float32) if output_final_state else None
 
+    # Policy and decode must execute the same loop and round the same FP32 intermediates.
+    # A specialized prefetch or PDL launch can change which multiply-adds are contracted.
     fused_recurrent_gated_delta_rule_fwd_kernel[(NV, N * HV)](
         q=q,
         k=k,
@@ -471,7 +479,7 @@ def fused_recurrent_gated_delta_rule_update(
         scale=scale,
         T=T,
         STEPS_PER_TOKEN=steps_per_token,
-        PREFETCH_NEXT=T > steps_per_token,
+        PREFETCH_NEXT=not batch_invariant and T > steps_per_token,
         COMPACT_OUTPUT=compact_output,
         H=H,
         HV=HV,
@@ -484,6 +492,7 @@ def fused_recurrent_gated_delta_rule_update(
         APPLY_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
         num_warps=1,
         num_stages=3,
-        **pdl_kwargs(),
+        enable_fp_fusion=not batch_invariant,
+        **({} if batch_invariant else pdl_kwargs()),
     )
     return o, final_state

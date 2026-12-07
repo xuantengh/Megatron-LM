@@ -19,10 +19,14 @@ from dataclasses import dataclass
 from typing import Optional, Sequence, Union
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_config import (
     Qwen3VLTransformerConfig,
+)
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
 )
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -37,6 +41,7 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
 
     def __init__(self, config: Qwen3VLTransformerConfig) -> None:
         super().__init__()
+        self.config = config
         self.patch_size = config.patch_size
         self.temporal_patch_size = config.temporal_patch_size
         self.in_channels = config.in_channels
@@ -49,6 +54,16 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
+        if self.config.batch_invariant_mode or is_batch_invariant_mode_enabled():
+            patch_dim = (
+                self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
+            )
+            return F.linear(
+                hidden_states.to(dtype=target_dtype).reshape(-1, patch_dim),
+                self.proj.weight.reshape(self.embed_dim, patch_dim),
+                self.proj.bias,
+            )
+
         hidden_states = hidden_states.view(
             -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
         )

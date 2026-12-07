@@ -40,6 +40,7 @@ from megatron.core.ssm.ops.gdp import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import BatchInvariantRMSNormFn
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
@@ -77,6 +78,86 @@ def get_parameter_local_cp_headwise(
     return param[slices]
 
 
+def _batch_invariant_causal_conv(x, weight, bias, *, cu_seqlens=None, history=None, seq_idx=None):
+    """Apply each convolution tap in the same FP32 order for policy, prefill and decode."""
+    batch, length, channels = x.shape
+    width = weight.shape[-1]
+    if cu_seqlens is None:
+        prefix = x.new_zeros(batch, width - 1, channels) if history is None else history
+        padded = torch.cat((prefix, x), dim=1)
+    else:
+        positions = torch.arange(length, device=x.device)
+        if seq_idx is None:
+            seq_idx = torch.searchsorted(cu_seqlens[1:], positions, right=True)
+        seq_idx = seq_idx[:length].long().clamp(0, cu_seqlens.numel() - 2)
+        starts = cu_seqlens[seq_idx]
+
+    acc = x.new_zeros(channels, dtype=torch.float32) if bias is None else bias.float()
+    for tap in range(width):
+        if cu_seqlens is None:
+            values = padded[:, tap : tap + length]
+        else:
+            source = positions + tap - width + 1
+            values = x[:, source.clamp_min(0)]
+            if history is None:
+                values = values.masked_fill((source < starts)[None, :, None], 0)
+            elif tap < width - 1:
+                prior = history[seq_idx, (source - starts + width - 1).clamp(0, width - 2)]
+                values = torch.where((source < starts)[None, :, None], prior, values)
+        acc = torch.addcmul(acc, values.float(), weight[:, tap].float())
+    return F.silu(acc).to(x.dtype)
+
+
+def _batch_invariant_qk_norm(x):
+    """Use the fixed per-row RMS reduction for L2 normalization of query and key heads."""
+    dim = x.shape[-1]
+    scale = x.new_full((dim,), dim**-0.5, dtype=torch.float32)
+    return BatchInvariantRMSNormFn.apply(x, scale, 1e-6 / dim, False)
+
+
+def _batch_invariant_recurrence(q, k, v, g, beta, cu_seqlens, state=None, state_indices=None):
+    """Use one packed, slot-indexed kernel for each policy, prefill and decode sequence."""
+    batch, length, heads, value_dim = v.shape
+    if cu_seqlens is None:
+        cu_seqlens = torch.arange(batch + 1, dtype=torch.int32, device=v.device) * length
+    if state is None:
+        num_sequences = cu_seqlens.numel() - 1
+        state = v.new_zeros((num_sequences, heads, k.shape[-1], value_dim), dtype=torch.float32)
+        state_indices = torch.arange(num_sequences, dtype=torch.int32, device=v.device)
+
+    inputs = [x.reshape(1, batch * length, *x.shape[2:]) for x in (q, k, v, g, beta)]
+    out, _ = fused_recurrent_gated_delta_rule_update(
+        *inputs,
+        cu_seqlens=cu_seqlens,
+        state=state,
+        state_indices=state_indices,
+        batch_invariant=True,
+    )
+    return out.reshape_as(v)
+
+
+class _BatchInvariantGatedDeltaRule(torch.autograd.Function):
+    """Use the decode recurrence for the policy forward and FLA's chunked VJP for training."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, g, beta, cu_seqlens):
+        """Run the batch-invariant recurrent forward pass and save inputs for backward."""
+        ctx.save_for_backward(q, k, v, g, beta, cu_seqlens)
+        return _batch_invariant_recurrence(q, k, v, g, beta, cu_seqlens)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Recompute FLA's chunked gated delta rule to obtain input gradients."""
+        q, k, v, g, beta, cu_seqlens = ctx.saved_tensors
+        # Both algorithms implement the same delta rule. Recompute FLA's intermediates
+        # here so the recurrent forward need not retain a K x V matrix for every token.
+        with torch.enable_grad():
+            inputs = [tensor.detach().requires_grad_(True) for tensor in (q, k, v, g, beta)]
+            output, _ = chunk_gated_delta_rule(*inputs, cu_seqlens=cu_seqlens)
+            grads = torch.autograd.grad(output, inputs, grad_output)
+        return *grads, None
+
+
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     # pylint: disable=missing-class-docstring
     def estimate_flops(
@@ -93,6 +174,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     def _setup_variant_attrs(self):
         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
+        if self.config.batch_invariant_mode and self.config.gdn_kernel_backend != "fla":
+            raise ValueError("Batch-invariant GDN requires gdn_kernel_backend='fla'.")
+        if self.config.batch_invariant_mode and self.gdn_pre_gated_delta_rule_fusion:
+            raise ValueError("Batch-invariant GDN requires gdn_pre_gated_delta_rule_fusion=False.")
         if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
             raise ValueError(
                 "Pre-GDR fusion is non-deterministic, but deterministic_mode=True. "
@@ -166,7 +251,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             self.num_value_heads // self.tp_size // cp_size,
         )
 
-    @jit_fuser
     def _compute_gates(
         self,
         A_log_local_cp: torch.Tensor,
@@ -176,14 +260,27 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         *gate_feats: tuple[torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the per-head log-decay g and the write strength beta."""
+        # The ordinary caller compiles input preparation as a whole. The eager BI
+        # caller needs the parameter-dtype rounding of exp before the FP32 product.
         # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
         beta, alpha = gate_feats
         g = -A_log_local_cp.exp() * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
         beta = beta.float().sigmoid()
         return g, {"beta": beta.contiguous()}
 
+    def _prepare_input_for_gated_delta_rule(self, *args, **kwargs):
+        if self.config.batch_invariant_mode:
+            return self._prepare_input_for_gated_delta_rule_eager(
+                *args, **kwargs, qk_normalizer=_batch_invariant_qk_norm
+            )
+        return super()._prepare_input_for_gated_delta_rule(*args, **kwargs)
+
     def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Normalize and gate the recurrence output, validating every fused call."""
+        if self.config.batch_invariant_mode:
+            norm = self.out_norm
+            y = BatchInvariantRMSNormFn.apply(x, norm.weight, norm.eps, norm.zero_centered_gamma)
+            return (y * self.act_fn(gate.float())).to(x.dtype)
         if self.config.gdn_gated_output_norm_fusion:
             from megatron.core.fusions.fused_gated_norm import fused_gated_norm, validate_gated_norm
 
@@ -320,13 +417,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             nvtx_range_pop(suffix="pre_gated_delta_rule")
 
         nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
-            **kernel_inputs,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens_q,
-        )
+        if self.config.batch_invariant_mode:
+            core_attn_out = _BatchInvariantGatedDeltaRule.apply(
+                query, key, value, g, beta, cu_seqlens_q
+            )
+        else:
+            core_attn_out, _ = self.gated_delta_rule(
+                **kernel_inputs,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=False,
+                cu_seqlens=cu_seqlens_q,
+            )
         nvtx_range_pop(suffix="gated_delta_rule")
 
         if self.recompute_norm_out:
@@ -385,9 +487,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                         "GDN dynamic inference requires gdn_kernel_backend='fla' because "
                         "only the FLA recurrent kernels are supported."
                     )
-                assert (
-                    not self.config.batch_invariant_mode
-                ), "GDN dynamic inference does not support batch-invariant mode."
                 assert (
                     get_pg_size(resolve_cp_group(self.pg_collection.cp, packed_seq_params)) == 1
                 ), "Context parallelism is not supported for GDN dynamic inference."
@@ -464,26 +563,48 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         assert replay_context is None, "ReplaySSM supports only Mamba-2 mixers."
 
         qkv, gate, beta, alpha = self._split_projection(projected, batch, seq_len, cp_size=1)
-        qkv = causal_conv1d_update(
-            qkv.to(conv_state.dtype),
-            conv_state,
-            self.conv1d.weight.squeeze(1).to(conv_state.dtype),
-            self.conv1d.bias.to(conv_state.dtype) if self.conv1d.bias is not None else None,
-            self.activation,
-            conv_state_indices=batch_indices,
-        ).to(qkv.dtype)
-
-        kernel_inputs = self._prepare_inference_inputs(qkv, beta, alpha, batch, seq_len)
-        core_attn_out, _ = fused_recurrent_gated_delta_rule_update(
-            **kernel_inputs,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            state=ssm_state,
-            state_indices=batch_indices,
-            use_qk_l2norm_in_kernel=self.use_qk_l2norm,
-            use_beta_sigmoid_in_kernel=True,
-        )
+        if self.config.batch_invariant_mode:
+            history = conv_state[batch_indices.clamp_min(0), :, 1:].transpose(1, 2)
+            final_state = torch.cat((history, qkv), dim=1).transpose(1, 2).to(conv_state.dtype)
+            tensor_masked_update(conv_state, batch_indices, final_state)
+            qkv = _batch_invariant_causal_conv(
+                qkv, self.conv1d.weight.squeeze(1), self.conv1d.bias, history=history
+            )
+            core_attn_out = self._batch_invariant_update(
+                qkv, gate, beta, alpha, ssm_state, batch_indices
+            )
+        else:
+            qkv = causal_conv1d_update(
+                qkv.to(conv_state.dtype),
+                conv_state,
+                self.conv1d.weight.squeeze(1).to(conv_state.dtype),
+                self.conv1d.bias.to(conv_state.dtype) if self.conv1d.bias is not None else None,
+                self.activation,
+                conv_state_indices=batch_indices,
+            ).to(qkv.dtype)
+            kernel_inputs = self._prepare_inference_inputs(qkv, beta, alpha, batch, seq_len)
+            core_attn_out, _ = fused_recurrent_gated_delta_rule_update(
+                **kernel_inputs,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                state=ssm_state,
+                state_indices=batch_indices,
+                use_qk_l2norm_in_kernel=self.use_qk_l2norm,
+                use_beta_sigmoid_in_kernel=True,
+            )
         return self._apply_gated_norm(core_attn_out, gate).reshape(batch, seq_len, -1)
+
+    def _batch_invariant_update(
+        self, qkv, gate, beta, alpha, state, batch_indices, cu_seqlens=None
+    ):
+        # Normalize and round the inputs at the same points as the training forward.
+        inputs = self._prepare_input_for_gated_delta_rule(
+            qkv, gate, self.A_log, self.dt_bias, *qkv.shape[:2], beta, alpha, cp_size_headwise=1
+        )
+        inputs.pop("gate")
+        return _batch_invariant_recurrence(
+            **inputs, state=state, state_indices=batch_indices, cu_seqlens=cu_seqlens
+        )
 
     def ssm_prefill(
         self,
@@ -516,18 +637,38 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         final_conv_state = causal_conv1d_varlen_carry_states(
             conv_input, cu_seqlens, previous_conv_state
         )
-        qkv = causal_conv1d_varlen_fn(
-            x=conv_input,
-            weight=self.conv1d.weight.squeeze(1).to(conv_state.dtype),
-            bias=self.conv1d.bias.to(conv_state.dtype) if self.conv1d.bias is not None else None,
-            activation=self.activation,
-            initial_states=previous_conv_state[:, :, 1:],
-            cu_seqlens=cu_seqlens,
-            precomputed_seq_idx=metadata.conv_seq_idx,
-            precomputed_seq_start=metadata.conv_seq_start,
-        )
-        qkv = qkv.unsqueeze(0).to(qkv_dtype)
+        if self.config.batch_invariant_mode:
+            qkv = _batch_invariant_causal_conv(
+                qkv,
+                self.conv1d.weight.squeeze(1),
+                self.conv1d.bias,
+                cu_seqlens=cu_seqlens,
+                history=previous_conv_state[:, :, 1:].transpose(1, 2),
+                seq_idx=metadata.conv_seq_idx,
+            )
+        else:
+            qkv = causal_conv1d_varlen_fn(
+                x=conv_input,
+                weight=self.conv1d.weight.squeeze(1).to(conv_state.dtype),
+                bias=(
+                    self.conv1d.bias.to(conv_state.dtype) if self.conv1d.bias is not None else None
+                ),
+                activation=self.activation,
+                initial_states=previous_conv_state[:, :, 1:],
+                cu_seqlens=cu_seqlens,
+                precomputed_seq_idx=metadata.conv_seq_idx,
+                precomputed_seq_start=metadata.conv_seq_start,
+            )
+            qkv = qkv.unsqueeze(0).to(qkv_dtype)
         tensor_masked_update(conv_state, batch_indices, final_conv_state)
+
+        if self.config.batch_invariant_mode:
+            # Match the decode recurrence at every prompt boundary, including its FP32 state.
+            core_attn_out = self._batch_invariant_update(
+                qkv, gate, beta, alpha, ssm_state, batch_indices, cu_seqlens
+            )
+            y = self._apply_gated_norm(core_attn_out, gate)
+            return y.reshape(1, token_count, -1).transpose(0, 1).contiguous()
 
         kernel_inputs = self._prepare_inference_inputs(qkv, beta, alpha, 1, token_count)
         # GDP expects matching Q/K/V head counts and already-transformed gates.
@@ -589,7 +730,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             if self.conv_bias
             else None
         )
-        if self.config.deterministic_mode:
+        if self.config.batch_invariant_mode:
+            qkv = _batch_invariant_causal_conv(
+                qkv, conv1d_weight.squeeze(1), conv1d_bias, cu_seqlens=cu_seqlens_q
+            )
+        elif self.config.deterministic_mode:
             qkv = qkv.transpose(1, 2).contiguous()  # b, s, d -> b, d, s
             conv_out = F.conv1d(
                 input=qkv,  # Torch-native only accept [b, d, s] format input

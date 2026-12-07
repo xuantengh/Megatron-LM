@@ -193,6 +193,23 @@ class TestGatedDeltaNetInference:
         actual, _ = self.gdn.out_proj(torch.cat(outputs, dim=0))
         torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
 
+    @torch.inference_mode()
+    def test_batch_invariant_prefill_decode_matches_policy(self):
+        """A packed neighbor and a prefill/decode split preserve the policy recurrence."""
+        self.gdn.config.batch_invariant_mode = True
+        hidden = torch.randn(68, 1, self.gdn.hidden_size, device="cuda", dtype=torch.bfloat16)
+        projected, _ = self.gdn.in_proj(hidden)
+        expected = self.gdn.forward_pre_attn_and_core_attn(hidden, None)
+        conv, state = self._empty_states()
+        state = state.float()
+        packed = torch.cat((projected[-7:], projected[:65]))
+        output = self.gdn.ssm_prefill(packed, conv, state, self._prefill_context([7, 65], [1, 3]))
+        outputs = [output[7:]]
+        slot = torch.tensor([3], device="cuda", dtype=torch.int32)
+        for token in projected[65:]:
+            outputs.append(self.gdn.ssm_decode(token.view(1, 1, -1), conv, state, slot))
+        torch.testing.assert_close(torch.cat(outputs), expected, rtol=0, atol=0)
+
     def test_forward_returns_dynamic_inference_result_without_reprojecting(self):
         """ssm_dynamic_inference already projects, so forward must return it untouched.
 

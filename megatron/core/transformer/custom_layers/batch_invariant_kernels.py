@@ -593,6 +593,9 @@ _batch_invariant_MODE = False
 _batch_invariant_LIB = None
 _TE_GENERAL_GEMM_ORIG = None
 _TE_RMSNORM_ORIG_FWD = None
+_TE_LAYERNORM_ORIG_FWD = None
+_TE_LAYERNORM_HAD_OWN_FWD = False
+_TE_SKIP_RMSNORM = False
 _MEG_TE_GENERAL_GEMM_ORIG = None
 _TE_RMSNORM_FUNC_ORIGS: Dict[str, Any] = {}
 _TE_GEMM_FUNC_ORIGS: Dict[str, Any] = {}
@@ -629,9 +632,12 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
             bit-class is held constant by the 64-multiple alignment
             discipline instead of kernel substitution.
     """
-    global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
+    global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _TE_LAYERNORM_ORIG_FWD
+    global _TE_LAYERNORM_HAD_OWN_FWD, _TE_SKIP_RMSNORM, _MEG_TE_GENERAL_GEMM_ORIG
     import transformer_engine.pytorch as te
     import transformer_engine.pytorch.cpp_extensions as te_cpp
+
+    _TE_SKIP_RMSNORM = skip_rmsnorm
 
     if not skip_gemm:
         # Patch general_gemm once
@@ -665,55 +671,66 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
             _MEG_TE_GENERAL_GEMM_ORIG = meg_te.general_gemm
             meg_te.general_gemm = _te_general_gemm_patched
 
-    if skip_rmsnorm:
-        # Everything below patches normalization only (RMSNorm class/module
-        # functions and the fused-module apply_normalization entry).
-        return
+    # Patch LayerNorm.forward once; unlike RMSNorm under te_native's 64-multiple
+    # alignment, vision encoders pass arbitrary patch counts to TE LayerNorm.
+    ln_cls = getattr(te, "LayerNorm", None)
+    if ln_cls is None:
+        ln_cls = getattr(te, "pytorch", None)
+        ln_cls = getattr(ln_cls, "LayerNorm", None)
+    if ln_cls is not None and _TE_LAYERNORM_ORIG_FWD is None and hasattr(ln_cls, "forward"):
+        _TE_LAYERNORM_HAD_OWN_FWD = "forward" in ln_cls.__dict__
+        _TE_LAYERNORM_ORIG_FWD = ln_cls.forward
+        ln_cls.forward = _te_layernorm_forward_patched
 
-    # Patch RMSNorm.forward once (class may be on te or te.pytorch)
-    rms_cls = getattr(te, "RMSNorm", None)
-    if rms_cls is None:
-        rms_cls = getattr(te, "pytorch", None)
-        rms_cls = getattr(rms_cls, "RMSNorm", None)
-    if rms_cls is not None and _TE_RMSNORM_ORIG_FWD is None and hasattr(rms_cls, "forward"):
-        _TE_RMSNORM_ORIG_FWD = rms_cls.forward
-        rms_cls.forward = _te_rmsnorm_forward_patched
+    if not skip_rmsnorm:
+        # Patch RMSNorm.forward once (class may be on te or te.pytorch)
+        rms_cls = getattr(te, "RMSNorm", None)
+        if rms_cls is None:
+            rms_cls = getattr(te, "pytorch", None)
+            rms_cls = getattr(rms_cls, "RMSNorm", None)
+        if rms_cls is not None and _TE_RMSNORM_ORIG_FWD is None and hasattr(rms_cls, "forward"):
+            _TE_RMSNORM_ORIG_FWD = rms_cls.forward
+            rms_cls.forward = _te_rmsnorm_forward_patched
 
-    # Patch TE module-level RMSNorm functions used by fused LayerNormLinear
-    import transformer_engine.pytorch.module.layernorm as te_layernorm_mod
+        # Patch TE module-level RMSNorm functions used by fused LayerNormLinear
+        import transformer_engine.pytorch.module.layernorm as te_layernorm_mod
 
-    def _make_rmsnorm_patched(orig_func):
-        # Module-level helpers (e.g. transformer_engine.pytorch.module.layernorm.rmsnorm)
-        # do not go through the RMSNorm class, so we also wrap those functions here.
-        def _patched(*args, **kwargs):
-            # If batch-invariant mode is off, use original
-            if not is_batch_invariant_mode_enabled():
-                return orig_func(*args, **kwargs)
+        def _make_rmsnorm_patched(orig_func):
+            # Module-level helpers (e.g. transformer_engine.pytorch.module.layernorm.rmsnorm)
+            # do not go through the RMSNorm class, so we also wrap those functions here.
+            def _patched(*args, **kwargs):
+                # If batch-invariant mode is off, use original
+                if not is_batch_invariant_mode_enabled():
+                    return orig_func(*args, **kwargs)
 
-            # Extract x, weight, eps from args/kwargs per TE signatures
-            x = args[0] if len(args) > 0 else kwargs.get("x")
-            weight = args[1] if len(args) > 1 else kwargs.get("weight")
-            eps = (args[2] if len(args) > 2 else None) if "eps" not in kwargs else kwargs.get("eps")
-            if eps is None:
-                eps = 1e-5
-            if x is None or weight is None:
-                return orig_func(*args, **kwargs)
+                # Extract x, weight, eps from args/kwargs per TE signatures
+                x = args[0] if len(args) > 0 else kwargs.get("x")
+                weight = args[1] if len(args) > 1 else kwargs.get("weight")
+                eps = (
+                    (args[2] if len(args) > 2 else None)
+                    if "eps" not in kwargs
+                    else kwargs.get("eps")
+                )
+                if eps is None:
+                    eps = 1e-5
+                if x is None or weight is None:
+                    return orig_func(*args, **kwargs)
 
-            y = rmsnorm_batch_invariant(x, weight, float(eps))
-            # Match TE behavior: cast output to parameter dtype
-            return y.to(weight.dtype)
+                y = rmsnorm_batch_invariant(x, weight, float(eps))
+                # Match TE behavior: cast output to parameter dtype
+                return y.to(weight.dtype)
 
-        return _patched
+            return _patched
 
-    for name in ("rmsnorm", "rmsnorm_forward", "rmsnorm_fwd"):
-        if hasattr(te_layernorm_mod, name) and name not in _TE_RMSNORM_FUNC_ORIGS:
-            orig = getattr(te_layernorm_mod, name)
-            _TE_RMSNORM_FUNC_ORIGS[name] = orig
-            setattr(te_layernorm_mod, name, _make_rmsnorm_patched(orig))
+        for name in ("rmsnorm", "rmsnorm_forward", "rmsnorm_fwd"):
+            if hasattr(te_layernorm_mod, name) and name not in _TE_RMSNORM_FUNC_ORIGS:
+                orig = getattr(te_layernorm_mod, name)
+                _TE_RMSNORM_FUNC_ORIGS[name] = orig
+                setattr(te_layernorm_mod, name, _make_rmsnorm_patched(orig))
 
     # Patch the fused-module normalization entry (`apply_normalization`). TE's
-    # fused LayerNormLinear / LayerNormMLP call this instead of RMSNorm.forward,
-    # so without this patch their internal RMSNorm runs TE's tex kernel, whose
+    # fused LayerNormLinear / LayerNormMLP call this instead of RMSNorm/LayerNorm.forward,
+    # so without this patch their internal norm runs TE's tex kernel, whose
     # within-row reduction strategy depends on the total row count — i.e. it is
     # NOT batch-invariant (observed: same rows, different output at 928 vs 2274
     # rows on GB200, 1 bf16 ulp per layer, amplifying across depth).
@@ -742,12 +759,16 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
 
 def _te_unpatch_for_batch_invariant():
     """Restore original Transformer Engine functions if they were patched."""
-    global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
+    global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _TE_LAYERNORM_ORIG_FWD
+    global _TE_LAYERNORM_HAD_OWN_FWD, _TE_SKIP_RMSNORM, _MEG_TE_GENERAL_GEMM_ORIG
+    _TE_SKIP_RMSNORM = False
     te_cpp = _import_module_if_available("transformer_engine.pytorch.cpp_extensions")
     te = _import_module_if_available("transformer_engine.pytorch")
     if te_cpp is None or te is None:
         _TE_GENERAL_GEMM_ORIG = None
         _TE_RMSNORM_ORIG_FWD = None
+        _TE_LAYERNORM_ORIG_FWD = None
+        _TE_LAYERNORM_HAD_OWN_FWD = False
         _MEG_TE_GENERAL_GEMM_ORIG = None
         return
 
@@ -762,6 +783,18 @@ def _te_unpatch_for_batch_invariant():
     if rms_cls is not None and _TE_RMSNORM_ORIG_FWD is not None:
         rms_cls.forward = _TE_RMSNORM_ORIG_FWD
         _TE_RMSNORM_ORIG_FWD = None
+
+    ln_cls = getattr(te, "LayerNorm", None)
+    if ln_cls is None:
+        ln_cls = getattr(te, "pytorch", None)
+        ln_cls = getattr(ln_cls, "LayerNorm", None)
+    if ln_cls is not None and _TE_LAYERNORM_ORIG_FWD is not None:
+        if _TE_LAYERNORM_HAD_OWN_FWD:
+            ln_cls.forward = _TE_LAYERNORM_ORIG_FWD
+        elif "forward" in ln_cls.__dict__:
+            delattr(ln_cls, "forward")
+        _TE_LAYERNORM_ORIG_FWD = None
+        _TE_LAYERNORM_HAD_OWN_FWD = False
 
     meg_te = _import_module_if_available("megatron.core.extensions.transformer_engine")
     if (
@@ -971,20 +1004,21 @@ def _te_apply_normalization_patched(
 ):
     """Batch-invariant replacement for TE's fused-module `apply_normalization`.
 
-    Routes RMSNorm through the batch-invariant implementation (fp32 stats via
-    `mean_dim`, deterministic within-row reduction independent of row count).
-    Falls back to the original TE kernel for configurations the BI path does
-    not cover (LayerNorm, fp8 quantized output).
+    Routes RMSNorm (when not skipped by `te_native`) and LayerNorm through
+    batch-invariant implementations (fp32 stats via `mean_dim`, deterministic
+    within-row reduction independent of row count). Falls back to the original
+    TE kernel for configurations the BI path does not cover (e.g. fp8 quantized output).
 
     Returns `(ln_out, mu, rsigma)` like TE: `mu` is None for RMSNorm and
-    `rsigma` is fp32 with shape [rows], which TE's rmsnorm backward consumes.
+    `[rows]` fp32 for LayerNorm; `rsigma` is `[rows]` fp32 for both.
     """
     orig = _TE_APPLY_NORM_ORIGS.get("module._common.apply_normalization")
+    use_bi_rmsnorm = normalization == "RMSNorm" and not _TE_SKIP_RMSNORM and ln_bias is None
+    use_bi_layernorm = normalization == "LayerNorm"
     if (
         not is_batch_invariant_mode_enabled()
-        or normalization != "RMSNorm"
         or output_quantizer is not None
-        or ln_bias is not None
+        or not (use_bi_rmsnorm or use_bi_layernorm)
     ):
         assert orig is not None, "TE apply_normalization original not captured"
         return orig(
@@ -1004,9 +1038,20 @@ def _te_apply_normalization_patched(
     w_fp32 = ln_weight.float()
     if zero_centered_gamma:
         w_fp32 = w_fp32 + 1.0
-    ms = mean_dim(x_fp32 * x_fp32, dim=-1, keepdim=True)
-    rsigma = torch.rsqrt(ms + eps)
-    out_fp32 = (x_fp32 * rsigma) * w_fp32
+    if use_bi_layernorm:
+        mu = mean_dim(x_fp32, dim=-1, keepdim=True)
+        diff = x_fp32 - mu
+        var = mean_dim(diff * diff, dim=-1, keepdim=True)
+        rsigma = torch.rsqrt(var + eps)
+        out_fp32 = (diff * rsigma) * w_fp32
+        if ln_bias is not None:
+            out_fp32 = out_fp32 + ln_bias.float()
+        mu_out = mu.reshape(-1)
+    else:
+        ms = mean_dim(x_fp32 * x_fp32, dim=-1, keepdim=True)
+        rsigma = torch.rsqrt(ms + eps)
+        out_fp32 = (x_fp32 * rsigma) * w_fp32
+        mu_out = None
 
     # The fused-module callers (layernorm_linear / layernorm_mlp) pass a torch.dtype
     # output_dtype (inputmat.dtype); assert that so we never silently ignore a TE
@@ -1020,8 +1065,8 @@ def _te_apply_normalization_patched(
         ln_out.copy_(out_fp32)
     else:
         ln_out = out_fp32.to(output_dtype)
-    # TE's rmsnorm backward requires a 1-D [rows] rsigma, whatever the input's rank.
-    return ln_out, None, rsigma.reshape(-1)
+    # TE's norm backward requires 1-D [rows] stats, whatever the input's rank.
+    return ln_out, mu_out, rsigma.reshape(-1)
 
 
 def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
@@ -1160,6 +1205,90 @@ def _te_rmsnorm_forward_patched(self, x: torch.Tensor) -> torch.Tensor:
     eps = getattr(self, "eps", 1e-5)
     zero_centered_gamma = getattr(self, "zero_centered_gamma", False)
     return BatchInvariantRMSNormFn.apply(x, weight, eps, zero_centered_gamma)
+
+
+class BatchInvariantLayerNormFn(torch.autograd.Function):
+    """Autograd function implementing batch-invariant LayerNorm."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        eps: float,
+        zero_centered_gamma: bool,
+    ):
+        """Forward pass for batch-invariant LayerNorm using per-row `mean_dim` stats."""
+        if not x.is_cuda:
+            raise RuntimeError("Batch-invariant LayerNorm requires CUDA tensors.")
+        if not _is_supported_dtype_for_bik(x.dtype):
+            raise RuntimeError(f"Unsupported dtype for batch-invariant LayerNorm: {x.dtype}")
+
+        x_dtype = x.dtype
+        x_fp32 = x.float()
+        w_fp32 = weight.to(device=x.device, dtype=torch.float32)
+        if zero_centered_gamma:
+            w_fp32 = w_fp32 + 1.0
+        mu = mean_dim(x_fp32, dim=-1, keepdim=True)
+        diff = x_fp32 - mu
+        var = mean_dim(diff * diff, dim=-1, keepdim=True)
+        rsigma = torch.rsqrt(var + eps)
+        out_fp32 = (diff * rsigma) * w_fp32
+        if bias is not None:
+            out_fp32 = out_fp32 + bias.to(device=x.device, dtype=torch.float32)
+        out = out_fp32.to(x_dtype)
+
+        ctx.eps = eps
+        ctx.zero_centered_gamma = zero_centered_gamma
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.save_for_backward(x, weight, mu, rsigma)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        """Backward pass for batch-invariant LayerNorm in fp32."""
+        x, weight, mu, rsigma = ctx.saved_tensors
+        go_fp32 = grad_output.float()
+        x_fp32 = x.float()
+        w_fp32 = weight.to(device=x.device, dtype=torch.float32)
+        if ctx.zero_centered_gamma:
+            w_fp32 = w_fp32 + 1.0
+        x_hat = (x_fp32 - mu) * rsigma
+        D = x.shape[-1]
+
+        red_dims = tuple(range(0, go_fp32.ndim - 1))
+        g_w = (go_fp32 * x_hat).sum(dim=red_dims).to(weight.dtype)
+        g_b = go_fp32.sum(dim=red_dims).to(ctx.bias_dtype) if ctx.bias_dtype is not None else None
+
+        g_xhat = go_fp32 * w_fp32
+        mean_g = g_xhat.sum(dim=-1, keepdim=True) / D
+        mean_gxhat = (g_xhat * x_hat).sum(dim=-1, keepdim=True) / D
+        dx = (rsigma * (g_xhat - mean_g - x_hat * mean_gxhat)).to(x.dtype)
+
+        return dx, g_w, g_b, None, None
+
+
+def layernorm_batch_invariant(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    eps: float,
+    zero_centered_gamma: bool = False,
+) -> torch.Tensor:
+    """Batch-invariant LayerNorm wrapper delegating to `BatchInvariantLayerNormFn`."""
+    return BatchInvariantLayerNormFn.apply(x, weight, bias, eps, zero_centered_gamma)
+
+
+def _te_layernorm_forward_patched(self, x: torch.Tensor) -> torch.Tensor:
+    """Patched TE LayerNorm.forward that routes to batch-invariant LayerNorm."""
+    weight = getattr(self, "weight", None)
+    if weight is None:
+        raise RuntimeError("Batch-invariant LayerNorm requires affine weight.")
+    bias = getattr(self, "bias", None)
+    eps = getattr(self, "eps", 1e-5)
+    zero_centered_gamma = getattr(self, "zero_centered_gamma", False)
+    return BatchInvariantLayerNormFn.apply(x, weight, bias, eps, zero_centered_gamma)
 
 
 def is_batch_invariant_mode_enabled():

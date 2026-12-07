@@ -1891,14 +1891,21 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         """Run core attention followed by the output projection."""
         return self.forward_post_core_attn(self.forward_pre_attn_and_core_attn(*args, **kwargs))
 
-    @jit_fuser
     def _apply_output_gate(self, x, gate):
+        if self.config.batch_invariant_mode:
+            # Policy and rollout must round sigmoid before multiplying by the attention output.
+            return self._apply_output_gate_eager(x, gate)
+        return self._apply_output_gate_fused(x, gate)
+
+    def _apply_output_gate_eager(self, x, gate):
         x_dtype = x.dtype
         gate = gate.contiguous()
         gate = gate.view(*x.shape)
         x = x * torch.sigmoid(gate.float())
         x = x.to(x_dtype)
         return x
+
+    _apply_output_gate_fused = jit_fuser(_apply_output_gate_eager)
 
     def set_for_recompute_input_layernorm(self):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8."""

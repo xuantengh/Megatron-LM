@@ -569,8 +569,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         y = y.to(x_dtype)
         return y
 
-    @jit_fuser
-    def _prepare_input_for_gated_delta_rule(
+    def _prepare_input_for_gated_delta_rule_eager(
         self,
         qkv: torch.Tensor,
         gate: torch.Tensor,
@@ -580,6 +579,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         seq_len: int,
         *gate_feats: tuple[torch.Tensor],
         cp_size_headwise: int | None = None,
+        qk_normalizer=None,
     ) -> dict[str, torch.Tensor]:
         """
         Prepare all gated delta rule kernel inputs.
@@ -605,7 +605,9 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
         # Apply L2 norm to query and key
         if self.use_qk_l2norm:
-            normalize = torch_l2norm if self.config.deterministic_mode else l2norm
+            normalize = qk_normalizer or (
+                torch_l2norm if self.config.deterministic_mode else l2norm
+            )
             query_key = normalize(query_key.contiguous())
 
         # Split query and key
@@ -631,6 +633,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             **variant_kernel_inputs,
         }
         return kernel_inputs
+
+    _prepare_input_for_gated_delta_rule = jit_fuser(_prepare_input_for_gated_delta_rule_eager)
 
     def _compute_gates(
         self,
